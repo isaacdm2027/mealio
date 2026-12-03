@@ -12,12 +12,16 @@ How it works:
      Calories must be within 10% of the student's target, and never below the safety floor.
   6. Portions: if a plan misses the calorie target, our code scales the portions up or down to hit it
      (calories scale in a straight line), and Claude re-picks package counts for the new amounts.
-  7. Variety: no meal should repeat more than 3 times a week. This is a "soft" check: if a plan
+  7. Budget in code: the AI only judges which Kroger products are the right food. Our code then
+     works out the cheapest way to cover each item's weekly amount from package sizes, and if the
+     plan is still over budget, trims portions to the low end of the calorie range before failing it.
+  8. Variety: no meal should repeat more than 3 times a week. This is a "soft" check: if a plan
      passes everything else but repeats meals, Claude gets one chance to add variety. If that
      would break the budget (or another check), we keep the earlier plan and its repeats.
 
 Run with:  python engine.py
 """
+import math
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -126,10 +130,10 @@ PLAN_TOOL = {
     },
 }
 
-# Lets Claude pick from the real Kroger products we found
+# Claude judges which real Kroger products are the right food; our code does the cost math
 CHOOSE_TOOL = {
-    "name": "choose_products",
-    "description": "For each grocery item, choose one of the listed Kroger products and how many packages to buy.",
+    "name": "judge_products",
+    "description": "For each grocery item, say which listed Kroger products are a correct match for it.",
     "input_schema": {
         "type": "object",
         "properties": {
@@ -139,16 +143,38 @@ CHOOSE_TOOL = {
                     "type": "object",
                     "properties": {
                         "item_number": {"type": "integer"},
-                        "option_number": {"type": "integer"},
-                        "packages": {"type": "integer", "minimum": 1},
+                        "acceptable_options": {
+                            "type": "array", "items": {"type": "integer"},
+                            "description": "Every option that is the right food in the right form",
+                        },
+                        "preferred_option": {"type": "integer"},
+                        "packages": {"type": "integer", "minimum": 1,
+                                     "description": "Packages of the preferred option to cover one week"},
                     },
-                    "required": ["item_number", "option_number", "packages"],
+                    "required": ["item_number", "acceptable_options", "preferred_option", "packages"],
                 },
             }
         },
         "required": ["choices"],
     },
 }
+
+# Grams per unit, for turning a Kroger package size into a weight
+UNIT_GRAMS = {"lb": 453.6, "lbs": 453.6, "oz": 28.35, "fl oz": 29.57, "g": 1.0, "kg": 1000.0,
+              "gal": 3785.0, "qt": 946.0, "pt": 473.0, "l": 1000.0, "ml": 1.0}
+EGG_GRAMS = 50  # one large egg
+
+
+def package_grams(size, item_name=""):
+    """Weight of one package in grams, from a size like '16 oz', '3 lb', '1 gal' or '18 ct' (eggs).
+    Returns None when the size can't be turned into a weight, so we never guess."""
+    text = str(size).lower().replace(",", "")
+    for number, unit in re.findall(r"(\d+(?:\.\d+)?)\s*(fl oz|lbs|lb|oz|kg|gal|qt|pt|ml|g|l)\b", text):
+        return float(number) * UNIT_GRAMS[unit]
+    count = re.search(r"(\d+)\s*(ct|count)\b", text)
+    if count and "egg" in item_name.lower():
+        return int(count.group(1)) * EGG_GRAMS
+    return None
 
 
 def calorie_range(profile):
@@ -290,10 +316,11 @@ def kroger_options(token, item, location_id):
     return options
 
 
-# ---------- Step 3: the AI picks from the real products ----------
+# ---------- Step 3: the AI judges the products, our code does the cost math ----------
 
-def choose_products(client, items, options_by_item):
-    """Claude chooses which real product (and how many) covers each item most cheaply."""
+def judge_products(client, items, options_by_item):
+    """Claude says which real Kroger products are the right food for each item (a judgment call).
+    Returns (acceptable, ai_pick, usage): acceptable[i] = option numbers; ai_pick[i] = (option, packages)."""
     lines = []
     for i, (item, options) in enumerate(zip(items, options_by_item)):
         if not options:
@@ -302,32 +329,68 @@ def choose_products(client, items, options_by_item):
         lines.append(f"Item {i}: {item['item']} (need {item['quantity_to_buy']}{grams})")
         for j, option in enumerate(options):
             lines.append(f"   Option {j}: {option['description']} {option['size']} - ${option['price']:.2f}")
+    if not lines:
+        return {}, {}, None
     prompt = (
-        "The student's budget is tight. For each item, choose the option and number of packages that covers "
-        "one week's need at the lowest total cost, even if that is a smaller package. "
-        "Prefer store brands. Use only the options listed, and choose for every item.\n\n" + "\n".join(lines)
+        "For each item, list every option that is the right food in the right form (for example, not egg "
+        "whites for eggs, not broth for chicken, not a snack bar for oats). Also give your preferred option "
+        "and how many packages of it cover one week. Use only the options listed, and answer for every item."
+        "\n\n" + "\n".join(lines)
     )
     response = client.messages.create(
         model=MODEL,
         max_tokens=2000,
         tools=[CHOOSE_TOOL],
-        tool_choice={"type": "tool", "name": "choose_products"},
+        tool_choice={"type": "tool", "name": "judge_products"},
         messages=[{"role": "user", "content": prompt}],
     )
-    result = next(block.input for block in response.content if block.type == "tool_use")
+    result = next((block.input for block in response.content if block.type == "tool_use"), {})
 
-    # Keep only valid choices, so the AI can never point to a product we did not find
-    choices = {}
+    # Keep only option numbers that exist, so the AI can never point to a product we did not find
+    acceptable, ai_pick = {}, {}
     for choice in result.get("choices", []):
-        i, j, packages = choice["item_number"], choice["option_number"], choice["packages"]
-        if 0 <= i < len(items) and 0 <= j < len(options_by_item[i]) and 1 <= packages <= 10:
-            choices[i] = (options_by_item[i][j], packages)
+        i = choice.get("item_number")
+        if not isinstance(i, int) or not 0 <= i < len(items):
+            continue
+        valid = [j for j in choice.get("acceptable_options", []) if isinstance(j, int) and 0 <= j < len(options_by_item[i])]
+        if valid:
+            acceptable[i] = valid
+        j, packages = choice.get("preferred_option"), choice.get("packages")
+        if isinstance(j, int) and 0 <= j < len(options_by_item[i]) and isinstance(packages, int) and 1 <= packages <= 10:
+            ai_pick[i] = (j, packages)
+    return acceptable, ai_pick, response.usage
 
-    # If the AI skipped an item that does have prices, fall back to the cheapest real option
-    for i, options in enumerate(options_by_item):
-        if i not in choices and options:
-            choices[i] = (min(options, key=lambda o: o["price"]), 1)
-    return choices, response.usage
+
+def select_packages(items, options_by_item, acceptable, ai_pick):
+    """The budget math, in code: for each item, the cheapest way to cover its weekly grams
+    using only the products the AI judged correct. Package counts come from package sizes."""
+    choices = {}
+    for i, (item, options) in enumerate(zip(items, options_by_item)):
+        if not options:
+            continue
+        candidates = acceptable.get(i) or list(range(len(options)))
+        need = item.get("grams_per_week")
+        best = None
+        for j in candidates:
+            option = options[j]
+            grams = package_grams(option["size"], item["item"])
+            if need and grams:
+                packages = min(max(1, math.ceil(need / grams)), 10)
+                cost = option["price"] * packages
+                if best is None or cost < best[2]:
+                    best = (option, packages, cost)
+        if best:
+            choices[i] = (best[0], best[1])
+        elif i in ai_pick:
+            # Size unknown (e.g. '1 ct'), so use the AI's package count, scaled if portions changed
+            j, packages = ai_pick[i]
+            planned, now = item.get("planned_grams"), item.get("grams_per_week")
+            if planned and now:
+                packages = min(max(1, math.ceil(packages * now / planned)), 10)
+            choices[i] = (options[j], packages)
+        else:
+            choices[i] = (min((options[j] for j in candidates), key=lambda o: o["price"]), 1)
+    return choices
 
 
 # ---------- Step 4: USDA nutrition ----------
@@ -556,6 +619,9 @@ def assemble_rows(items, choices, nutrition):
             "aisle": product["aisle"] if product else "",
             "calories_week": facts["calories"] if facts else None,
             "protein_week": facts["protein_g"] if facts else None,
+            "grams_used": item.get("grams_per_week"),
+            "grams_bought": package_grams(product["size"], item["item"]) * packages
+            if product and package_grams(product["size"], item["item"]) else None,  # None = size unknown
         })
     total_cost = sum(r["line_total"] or 0 for r in rows)
     daily_calories = sum(r["calories_week"] or 0 for r in rows) / 7
@@ -570,6 +636,7 @@ def scale_portions(items, nutrition, factor):
     for item, facts in zip(items, nutrition):
         item = dict(item)
         if item.get("grams_per_week"):
+            item.setdefault("planned_grams", item["grams_per_week"])
             item["grams_per_week"] = item["grams_per_week"] * factor
             item["quantity_to_buy"] = f"enough for about {item['grams_per_week']:.0f} g this week"
         new_items.append(item)
@@ -608,9 +675,11 @@ def build_plan(profile, progress=print):
             nutrition = list(usda_jobs)
 
         progress("Choosing the best-value products...")
-        choices, usage = choose_products(client, items, options_by_item)
-        tokens_in += usage.input_tokens
-        tokens_out += usage.output_tokens
+        acceptable, ai_pick, usage = judge_products(client, items, options_by_item)
+        if usage:
+            tokens_in += usage.input_tokens
+            tokens_out += usage.output_tokens
+        choices = select_packages(items, options_by_item, acceptable, ai_pick)
 
         (rows, unpriced, no_nutrition, no_amount, usda_errors,
          total_cost, daily_calories, daily_protein) = assemble_rows(items, choices, nutrition)
@@ -624,9 +693,7 @@ def build_plan(profile, progress=print):
             progress("Adjusting portions to hit your calorie target...")
             items, nutrition = scale_portions(items, nutrition, factor)
             plan["grocery_list"] = items
-            choices, usage = choose_products(client, items, options_by_item)
-            tokens_in += usage.input_tokens
-            tokens_out += usage.output_tokens
+            choices = select_packages(items, options_by_item, acceptable, ai_pick)
             before = daily_calories
             (rows, unpriced, no_nutrition, no_amount, usda_errors,
              total_cost, daily_calories, daily_protein) = assemble_rows(items, choices, nutrition)
@@ -634,6 +701,25 @@ def build_plan(profile, progress=print):
                 f"Portions {'increased' if factor > 1 else 'reduced'} by {abs(factor - 1) * 100:.0f}% "
                 f"({before:.0f} to {daily_calories:.0f} calories a day)."
             )
+
+        # Budget, enforced in code: if over budget, trim portions to the low end of the calorie
+        # range (still within the student's target) and keep the trim only if it lowers the cost
+        budget_note_attempt = None
+        if enough_data and total_cost > profile["budget"] and daily_calories > low:
+            trim = max((low + 1) / daily_calories, MIN_PORTION_FACTOR)  # +1 keeps it safely inside the range
+            t_items, t_nutrition = scale_portions(items, nutrition, trim)
+            t_choices = select_packages(t_items, options_by_item, acceptable, ai_pick)
+            trimmed = assemble_rows(t_items, t_choices, t_nutrition)
+            if trimmed[5] < total_cost:
+                before_cost = total_cost
+                items, nutrition, choices = t_items, t_nutrition, t_choices
+                plan["grocery_list"] = items
+                (rows, unpriced, no_nutrition, no_amount, usda_errors,
+                 total_cost, daily_calories, daily_protein) = trimmed
+                budget_note_attempt = (
+                    f"Trimmed portions to fit the budget (${before_cost:.2f} to ${total_cost:.2f}), "
+                    f"keeping {daily_calories:.0f} calories a day."
+                )
 
         # Problems with the data itself (not the food choices)
         data_problems = []
@@ -683,6 +769,8 @@ def build_plan(profile, progress=print):
 
         if portion_note:
             log.append(f"Attempt {attempt}: {portion_note}")
+        if budget_note_attempt:
+            log.append(f"Attempt {attempt}: {budget_note_attempt}")
         if service_error:
             log.append(f"Attempt {attempt}: stopped. {service_error}")
             break  # revising the plan can't fix an outage, so don't spend more attempts
